@@ -386,11 +386,13 @@ DEVICE:
   battery                                    Read battery level + charging status
 
 INPUT REMAP (Windows only, experimental):
-  rebind <from> <to> [--seconds <n>]         Global mouse remap; Ctrl+C to stop
+  rebind <from> <to> [<from> <to> ...] [--seconds <n>]
+                                             Global mouse remap; Ctrl+C to stop
     from: left, right, middle, back, forward, x1, x2
     to:   a key (a-z, 0-9, f1-f24, enter, space, tab, esc,
           up, down, arrow-left, arrow-right)
           or a mouse button (left, right, middle, back, forward, x1, x2)
+    Repeat <from> <to> pairs to remap several buttons at once.
     --seconds <n>                            Stop automatically after n seconds
 
 PERFORMANCE:
@@ -437,6 +439,7 @@ EXAMPLES:
   cli effect spectrum             # spectrum cycle
   cli rebind forward z --seconds 30  # forward side button types z for 30 seconds
   cli rebind back right              # back side button right-clicks
+  cli rebind back x forward z right q  # remap several buttons at once
   cli profile save Gaming --dpi 1600 1600 --effect static --rgb 255 0 128
 
 NOTES:

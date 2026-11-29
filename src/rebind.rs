@@ -10,16 +10,6 @@
 //! its own thread; the message loop performs the `SendInput` after the callback
 //! has returned. This is the pattern the Win32 docs recommend.
 
-#[cfg(target_os = "windows")]
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
-
-#[cfg(target_os = "windows")]
-static FROM_BUTTON: AtomicU8 = AtomicU8::new(0);
-#[cfg(target_os = "windows")]
-static PRESSED: AtomicBool = AtomicBool::new(false);
-#[cfg(target_os = "windows")]
-static THREAD_ID: AtomicU32 = AtomicU32::new(0);
-
 pub fn cmd_rebind(args: &[String]) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
@@ -34,16 +24,17 @@ pub fn cmd_rebind(args: &[String]) -> Result<(), String> {
 
 #[cfg(target_os = "windows")]
 mod windows {
-    use super::*;
     use std::ffi::c_void;
     use std::mem::{size_of, zeroed};
     use std::ptr::null_mut;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::OnceLock;
     use std::time::Duration;
 
     const WH_MOUSE_LL: i32 = 14;
     const WM_QUIT: u32 = 0x0012;
-    // Posted to our own thread: w_param carries 1 for a synthetic press and 0
-    // for a release. The value 0x8001 is WM_APP + 1.
+    // Posted to our own thread: the low byte carries 1 for a synthetic press and 0 for a release,
+    // the next byte carries the source button index. The value 0x8001 is WM_APP + 1.
     const WM_APP_REMAP: u32 = 0x8001;
     const WM_LBUTTONDOWN: usize = 0x0201;
     const WM_LBUTTONUP: usize = 0x0202;
@@ -73,6 +64,12 @@ mod windows {
     const CTRL_C_EVENT: u32 = 0;
     const CTRL_BREAK_EVENT: u32 = 1;
     const ERROR_ALREADY_EXISTS: u32 = 183;
+
+    static THREAD_ID: AtomicU32 = AtomicU32::new(0);
+    // Bit set per source button currently held, so duplicate down/up events
+    // forward only on real transitions.
+    static PRESSED: AtomicU32 = AtomicU32::new(0);
+    static MAPPINGS: OnceLock<Vec<Binding>> = OnceLock::new();
 
     #[repr(C)]
     struct Point {
@@ -174,20 +171,54 @@ mod windows {
         fn GetLastError() -> u32;
     }
 
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Button {
+        Left,
+        Right,
+        Middle,
+        Back,
+        Forward,
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Target {
+        Key { vk: u16, scan: u16 },
+        Mouse(Button),
+    }
+
+    #[derive(Clone, Copy)]
+    struct Binding {
+        source: Button,
+        target: Target,
+    }
+
     fn wide(text: &str) -> Vec<u16> {
         text.encode_utf16().chain(std::iter::once(0)).collect()
     }
 
-    unsafe extern "system" fn ctrl_handler(ctrl_type: u32) -> i32 {
-        if ctrl_type == CTRL_C_EVENT || ctrl_type == CTRL_BREAK_EVENT {
-            let thread_id = THREAD_ID.load(Ordering::SeqCst);
-            if thread_id != 0 && PostThreadMessageW(thread_id, WM_QUIT, 0, 0) != 0 {
-                return 1;
-            }
-            // Could not request a graceful stop: let the default handler end us.
-            return 0;
+    fn button_index(button: Button) -> u32 {
+        match button {
+            Button::Left => 0,
+            Button::Right => 1,
+            Button::Middle => 2,
+            Button::Back => 3,
+            Button::Forward => 4,
         }
-        0
+    }
+
+    fn button_from_index(index: u32) -> Option<Button> {
+        match index {
+            0 => Some(Button::Left),
+            1 => Some(Button::Right),
+            2 => Some(Button::Middle),
+            3 => Some(Button::Back),
+            4 => Some(Button::Forward),
+            _ => None,
+        }
+    }
+
+    fn button_bit(button: Button) -> u32 {
+        1 << button_index(button)
     }
 
     fn is_extended_key(vk: u16) -> bool {
@@ -217,14 +248,13 @@ mod windows {
         SendInput(1, &input, size_of::<Input>() as i32);
     }
 
-    unsafe fn send_mouse(button: u8, down: bool) {
+    unsafe fn send_mouse(button: Button, down: bool) {
         let (flags, mouse_data) = match button {
-            1 => (if down { MOUSEEVENTF_LEFTDOWN } else { MOUSEEVENTF_LEFTUP }, 0),
-            2 => (if down { MOUSEEVENTF_RIGHTDOWN } else { MOUSEEVENTF_RIGHTUP }, 0),
-            3 => (if down { MOUSEEVENTF_MIDDLEDOWN } else { MOUSEEVENTF_MIDDLEUP }, 0),
-            4 => (if down { MOUSEEVENTF_XDOWN } else { MOUSEEVENTF_XUP }, XBUTTON1),
-            5 => (if down { MOUSEEVENTF_XDOWN } else { MOUSEEVENTF_XUP }, XBUTTON2),
-            _ => return,
+            Button::Left => (if down { MOUSEEVENTF_LEFTDOWN } else { MOUSEEVENTF_LEFTUP }, 0),
+            Button::Right => (if down { MOUSEEVENTF_RIGHTDOWN } else { MOUSEEVENTF_RIGHTUP }, 0),
+            Button::Middle => (if down { MOUSEEVENTF_MIDDLEDOWN } else { MOUSEEVENTF_MIDDLEUP }, 0),
+            Button::Back => (if down { MOUSEEVENTF_XDOWN } else { MOUSEEVENTF_XUP }, XBUTTON1),
+            Button::Forward => (if down { MOUSEEVENTF_XDOWN } else { MOUSEEVENTF_XUP }, XBUTTON2),
         };
         let mut input: Input = zeroed();
         input.type_ = INPUT_MOUSE;
@@ -246,40 +276,43 @@ mod windows {
         }
     }
 
-    fn match_event(from: u8, w_param: usize, info: &MsllHookStruct) -> Option<bool> {
-        match from {
-            1 => match w_param {
-                WM_LBUTTONDOWN => Some(true),
-                WM_LBUTTONUP => Some(false),
-                _ => None,
-            },
-            2 => match w_param {
-                WM_RBUTTONDOWN => Some(true),
-                WM_RBUTTONUP => Some(false),
-                _ => None,
-            },
-            3 => match w_param {
-                WM_MBUTTONDOWN => Some(true),
-                WM_MBUTTONUP => Some(false),
-                _ => None,
-            },
-            4 | 5 => {
-                if w_param != WM_XBUTTONDOWN && w_param != WM_XBUTTONUP {
+    fn identify_button(w_param: usize, info: &MsllHookStruct) -> Option<(Button, bool)> {
+        let is_down = match w_param {
+            WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN => true,
+            WM_LBUTTONUP | WM_RBUTTONUP | WM_MBUTTONUP => false,
+            WM_XBUTTONDOWN => true,
+            WM_XBUTTONUP => false,
+            _ => return None,
+        };
+        let button = match w_param {
+            WM_LBUTTONDOWN | WM_LBUTTONUP => Button::Left,
+            WM_RBUTTONDOWN | WM_RBUTTONUP => Button::Right,
+            WM_MBUTTONDOWN | WM_MBUTTONUP => Button::Middle,
+            WM_XBUTTONDOWN | WM_XBUTTONUP => {
+                let xbutton = (info.mouse_data >> 16) as u32;
+                if xbutton == XBUTTON1 {
+                    Button::Back
+                } else if xbutton == XBUTTON2 {
+                    Button::Forward
+                } else {
                     return None;
-                }
-                let xbutton = (info.mouse_data >> 16) as u16;
-                let expected = if from == 4 { 1 } else { 2 };
-                if xbutton != expected {
-                    return None;
-                }
-                match w_param {
-                    WM_XBUTTONDOWN => Some(true),
-                    WM_XBUTTONUP => Some(false),
-                    _ => None,
                 }
             }
-            _ => None,
+            _ => return None,
+        };
+        Some((button, is_down))
+    }
+
+    unsafe extern "system" fn ctrl_handler(ctrl_type: u32) -> i32 {
+        if ctrl_type == CTRL_C_EVENT || ctrl_type == CTRL_BREAK_EVENT {
+            let thread_id = THREAD_ID.load(Ordering::SeqCst);
+            if thread_id != 0 && PostThreadMessageW(thread_id, WM_QUIT, 0, 0) != 0 {
+                return 1;
+            }
+            // Could not request a graceful stop: let the default handler end us.
+            return 0;
         }
+        0
     }
 
     unsafe extern "system" fn mouse_proc(code: i32, w_param: usize, l_param: isize) -> isize {
@@ -290,49 +323,53 @@ mod windows {
         if info.flags & LLMHF_INJECTED != 0 {
             return CallNextHookEx(null_mut(), code, w_param, l_param);
         }
-        let Some(is_down) = match_event(FROM_BUTTON.load(Ordering::SeqCst), w_param, info) else {
+        let Some((button, is_down)) = identify_button(w_param, info) else {
             return CallNextHookEx(null_mut(), code, w_param, l_param);
         };
-        // Forward only real down/up transitions of the source button.
-        let was_pressed = PRESSED.swap(is_down, Ordering::SeqCst);
+        let Some(mappings) = MAPPINGS.get() else {
+            return CallNextHookEx(null_mut(), code, w_param, l_param);
+        };
+        if !mappings.iter().any(|binding| binding.source == button) {
+            return CallNextHookEx(null_mut(), code, w_param, l_param);
+        }
+        let bit = button_bit(button);
+        let was_pressed = if is_down {
+            PRESSED.fetch_or(bit, Ordering::SeqCst) & bit != 0
+        } else {
+            PRESSED.fetch_and(!bit, Ordering::SeqCst) & bit != 0
+        };
         if is_down != was_pressed {
             // Never inject here: hand the work to the message loop and return.
             let thread_id = THREAD_ID.load(Ordering::SeqCst);
             if thread_id != 0 {
-                let press: usize = if is_down { 1 } else { 0 };
-                PostThreadMessageW(thread_id, WM_APP_REMAP, press, 0);
+                let packed = (button_index(button) << 8) | u32::from(is_down);
+                PostThreadMessageW(thread_id, WM_APP_REMAP, packed as usize, 0);
             }
         }
         1
     }
 
-    fn parse_from(raw: &str) -> Result<u8, String> {
+    fn parse_from(raw: &str) -> Result<Button, String> {
         match raw.to_ascii_lowercase().as_str() {
-            "left" | "lmb" => Ok(1),
-            "right" | "rmb" => Ok(2),
-            "middle" | "mmb" => Ok(3),
-            "back" | "x1" | "mouse4" | "m4" => Ok(4),
-            "forward" | "x2" | "mouse5" | "m5" => Ok(5),
+            "left" | "lmb" | "mouse1" | "m1" => Ok(Button::Left),
+            "right" | "rmb" | "mouse2" | "m2" => Ok(Button::Right),
+            "middle" | "mmb" | "mouse3" | "m3" => Ok(Button::Middle),
+            "back" | "x1" | "mouse4" | "m4" => Ok(Button::Back),
+            "forward" | "x2" | "mouse5" | "m5" => Ok(Button::Forward),
             other => Err(format!(
                 "unknown mouse button {other:?}; use left, right, middle, back, forward, x1, x2"
             )),
         }
     }
 
-    #[derive(Clone, Copy)]
-    enum Target {
-        Key { vk: u16, scan: u16 },
-        Mouse(u8),
-    }
-
     fn parse_to(raw: &str) -> Result<Target, String> {
         let lower = raw.to_ascii_lowercase();
         let vk = match lower.as_str() {
-            "left" | "lmb" | "mouse1" | "m1" => return Ok(Target::Mouse(1)),
-            "right" | "rmb" | "mouse2" | "m2" => return Ok(Target::Mouse(2)),
-            "middle" | "mmb" | "mouse3" | "m3" => return Ok(Target::Mouse(3)),
-            "back" | "x1" | "mouse4" | "m4" => return Ok(Target::Mouse(4)),
-            "forward" | "x2" | "mouse5" | "m5" => return Ok(Target::Mouse(5)),
+            "left" | "lmb" | "mouse1" | "m1" => return Ok(Target::Mouse(Button::Left)),
+            "right" | "rmb" | "mouse2" | "m2" => return Ok(Target::Mouse(Button::Right)),
+            "middle" | "mmb" | "mouse3" | "m3" => return Ok(Target::Mouse(Button::Middle)),
+            "back" | "x1" | "mouse4" | "m4" => return Ok(Target::Mouse(Button::Back)),
+            "forward" | "x2" | "mouse5" | "m5" => return Ok(Target::Mouse(Button::Forward)),
             "up" => 0x26,
             "down" => 0x28,
             "arrow-left" | "arrowleft" => 0x25,
@@ -374,39 +411,82 @@ mod windows {
         Some(0x70 + u16::from(index - 1))
     }
 
-    fn parse_seconds(args: &[String]) -> Result<Option<u64>, String> {
-        if args.is_empty() {
-            return Ok(None);
+    fn take_seconds(args: &[String]) -> Result<(Option<u64>, Vec<String>), String> {
+        let mut seconds = None;
+        let mut mapping_args = Vec::new();
+        let mut index = 0;
+        while index < args.len() {
+            if args[index] == "--seconds" {
+                let Some(value) = args.get(index + 1) else {
+                    return Err("--seconds requires <n>".into());
+                };
+                seconds = Some(parse_seconds_value(value)?);
+                index += 2;
+                continue;
+            }
+            mapping_args.push(args[index].clone());
+            index += 1;
         }
-        if args[0] != "--seconds" {
-            return Err(format!("unknown rebind flag {:?}", args[0]));
-        }
-        let Some(value) = args.get(1) else {
-            return Err("--seconds requires <n>".into());
-        };
+        Ok((seconds, mapping_args))
+    }
+
+    fn parse_seconds_value(value: &str) -> Result<u64, String> {
         let seconds = value
             .parse::<u64>()
             .map_err(|error| format!("invalid seconds: {error}"))?;
         if seconds == 0 {
             return Err("--seconds must be at least 1".into());
         }
-        Ok(Some(seconds))
+        Ok(seconds)
+    }
+
+    fn parse_bindings(mapping_args: &[String]) -> Result<Vec<Binding>, String> {
+        if mapping_args.is_empty() || mapping_args.len() % 2 != 0 {
+            return Err(usage());
+        }
+        let mut bindings: Vec<Binding> = Vec::with_capacity(mapping_args.len() / 2);
+        for pair in mapping_args.chunks(2) {
+            let source = parse_from(&pair[0])?;
+            if bindings.iter().any(|binding| binding.source == source) {
+                return Err(format!("duplicate source button {:?}", pair[0]));
+            }
+            let target = parse_to(&pair[1])?;
+            bindings.push(Binding { source, target });
+        }
+        Ok(bindings)
+    }
+
+    // Tracks how many sources currently hold each target so overlapping holds
+    // inject one target down and one target up.
+    unsafe fn apply_hold(holds: &mut Vec<(Target, u32)>, target: Target, down: bool) {
+        if let Some(position) = holds.iter().position(|(held, _)| *held == target) {
+            let count = &mut holds[position].1;
+            if down {
+                if *count == 0 {
+                    send_target(target, true);
+                }
+                *count += 1;
+            } else if *count > 0 {
+                *count -= 1;
+                if *count == 0 {
+                    send_target(target, false);
+                }
+            }
+            return;
+        }
+        if down {
+            send_target(target, true);
+            holds.push((target, 1));
+        }
     }
 
     fn usage() -> String {
-        "usage: rebind <from> <to> [--seconds <n>]\n  from: left, right, middle, back, forward, x1, x2\n  to: a-z, 0-9, f1-f24, enter, space, tab, esc, up, down, arrow-left, arrow-right, or a mouse button (left, right, middle, back, forward, x1, x2)".into()
+        "usage: rebind <from> <to> [<from> <to> ...] [--seconds <n>]\n  from: left, right, middle, back, forward, x1, x2\n  to: a-z, 0-9, f1-f24, enter, space, tab, esc, up, down, arrow-left, arrow-right, or a mouse button (left, right, middle, back, forward, x1, x2)\n  Repeat <from> <to> pairs to remap several buttons at once.".into()
     }
 
     pub fn run(args: &[String]) -> Result<(), String> {
-        let Some(from_raw) = args.first() else {
-            return Err(usage());
-        };
-        let Some(to_raw) = args.get(1) else {
-            return Err(usage());
-        };
-        let from = parse_from(from_raw)?;
-        let target = parse_to(to_raw)?;
-        let seconds = parse_seconds(&args[2..])?;
+        let (seconds, mapping_args) = take_seconds(args)?;
+        let bindings = parse_bindings(&mapping_args)?;
 
         // One instance at a time: keep a single global hook so behavior stays predictable.
         let mutex_name = wide("Local\\razer-rebind");
@@ -419,8 +499,10 @@ mod windows {
             return Err("another rebind is already running; stop it first".into());
         }
 
-        FROM_BUTTON.store(from, Ordering::SeqCst);
-        PRESSED.store(false, Ordering::SeqCst);
+        PRESSED.store(0, Ordering::SeqCst);
+        if MAPPINGS.set(bindings).is_err() {
+            return Err("rebind mappings already initialized".into());
+        }
 
         // Create this thread's message queue before installing the ctrl handler
         // so PostThreadMessageW from the handler always has a queue to target.
@@ -441,18 +523,24 @@ mod windows {
             return Err(format!("SetWindowsHookExW failed: {error}"));
         }
 
-        match target {
-            Target::Key { scan, .. } => {
-                println!("rebinding {from_raw} -> key {to_raw} (scan {scan:#04x})")
+        let bindings = MAPPINGS.get().expect("bindings set before hook");
+        for (pair, binding) in mapping_args.chunks(2).zip(bindings) {
+            match binding.target {
+                Target::Key { scan, .. } => {
+                    println!("rebinding {} -> {} (scan {scan:#04x})", pair[0], pair[1])
+                }
+                Target::Mouse(_) => println!("rebinding {} -> mouse {}", pair[0], pair[1]),
             }
-            Target::Mouse(_) => println!("rebinding {from_raw} -> mouse button {to_raw}"),
         }
         if let Some(value) = seconds {
             println!("test window: {value} seconds");
         } else {
             println!("press Ctrl+C to stop");
         }
-        if from <= 3 {
+        if bindings
+            .iter()
+            .any(|binding| matches!(binding.source, Button::Left | Button::Right | Button::Middle))
+        {
             println!("warning: remapping a primary mouse button suppresses normal clicking");
         }
 
@@ -466,7 +554,7 @@ mod windows {
             });
         }
 
-        let mut injected_down = false;
+        let mut holds: Vec<(Target, u32)> = Vec::new();
         let mut msg: Msg = unsafe { zeroed() };
         loop {
             let result = unsafe { GetMessageW(&mut msg, null_mut(), 0, 0) };
@@ -474,9 +562,15 @@ mod windows {
                 break;
             }
             if msg.message == WM_APP_REMAP {
-                let down = msg.w_param != 0;
-                unsafe { send_target(target, down) };
-                injected_down = down;
+                let index = (msg.w_param >> 8) as u32;
+                let down = msg.w_param & 1 != 0;
+                let Some(button) = button_from_index(index) else {
+                    continue;
+                };
+                let Some(binding) = bindings.iter().find(|binding| binding.source == button) else {
+                    continue;
+                };
+                unsafe { apply_hold(&mut holds, binding.target, down) };
                 continue;
             }
             unsafe {
@@ -485,11 +579,14 @@ mod windows {
             }
         }
 
-        // Remove the hook before the final release so it cannot re-enter us.
+        // Remove the hook before the final releases so it cannot re-enter us.
         unsafe { UnhookWindowsHookEx(hook) };
-        if injected_down {
-            unsafe { send_target(target, false) };
+        for (target, count) in &holds {
+            if *count > 0 {
+                unsafe { send_target(*target, false) };
+            }
         }
+        holds.clear();
         unsafe {
             SetConsoleCtrlHandler(Some(ctrl_handler), 0);
         }
