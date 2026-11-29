@@ -1,14 +1,20 @@
-//! Windows global mouse-to-key rebinding for testing.
+//! Windows global mouse-to-key and mouse-to-mouse rebinding for testing.
+//!
+//! A `WH_MOUSE_LL` callback runs on the system input path, so it must return
+//! almost immediately. Calling `SendInput` from inside it makes the injected
+//! event wait on the input thread that is itself waiting for the callback to
+//! return: a circular wait that stalls every input event until
+//! `LowLevelHooksTimeout` (up to 1 s) and freezes the cursor system-wide.
+//!
+//! So the hook callback only records the press/release and posts a message to
+//! its own thread; the message loop performs the `SendInput` after the callback
+//! has returned. This is the pattern the Win32 docs recommend.
 
 #[cfg(target_os = "windows")]
-use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 
 #[cfg(target_os = "windows")]
 static FROM_BUTTON: AtomicU8 = AtomicU8::new(0);
-#[cfg(target_os = "windows")]
-static TO_VK: AtomicU16 = AtomicU16::new(0);
-#[cfg(target_os = "windows")]
-static TO_SCAN: AtomicU16 = AtomicU16::new(0);
 #[cfg(target_os = "windows")]
 static PRESSED: AtomicBool = AtomicBool::new(false);
 #[cfg(target_os = "windows")]
@@ -36,6 +42,9 @@ mod windows {
 
     const WH_MOUSE_LL: i32 = 14;
     const WM_QUIT: u32 = 0x0012;
+    // Posted to our own thread: w_param carries 1 for a synthetic press and 0
+    // for a release. The value 0x8001 is WM_APP + 1.
+    const WM_APP_REMAP: u32 = 0x8001;
     const WM_LBUTTONDOWN: usize = 0x0201;
     const WM_LBUTTONUP: usize = 0x0202;
     const WM_RBUTTONDOWN: usize = 0x0204;
@@ -45,13 +54,25 @@ mod windows {
     const WM_XBUTTONDOWN: usize = 0x020B;
     const WM_XBUTTONUP: usize = 0x020C;
     const LLMHF_INJECTED: u32 = 0x00000001;
+    const INPUT_MOUSE: u32 = 0;
     const INPUT_KEYBOARD: u32 = 1;
     const KEYEVENTF_EXTENDEDKEY: u32 = 0x0001;
     const KEYEVENTF_KEYUP: u32 = 0x0002;
     const KEYEVENTF_SCANCODE: u32 = 0x0008;
+    const MOUSEEVENTF_LEFTDOWN: u32 = 0x0002;
+    const MOUSEEVENTF_LEFTUP: u32 = 0x0004;
+    const MOUSEEVENTF_RIGHTDOWN: u32 = 0x0008;
+    const MOUSEEVENTF_RIGHTUP: u32 = 0x0010;
+    const MOUSEEVENTF_MIDDLEDOWN: u32 = 0x0020;
+    const MOUSEEVENTF_MIDDLEUP: u32 = 0x0040;
+    const MOUSEEVENTF_XDOWN: u32 = 0x0080;
+    const MOUSEEVENTF_XUP: u32 = 0x0100;
+    const XBUTTON1: u32 = 0x0001;
+    const XBUTTON2: u32 = 0x0002;
     const MAPVK_VK_TO_VSC: u32 = 0;
     const CTRL_C_EVENT: u32 = 0;
     const CTRL_BREAK_EVENT: u32 = 1;
+    const ERROR_ALREADY_EXISTS: u32 = 183;
 
     #[repr(C)]
     struct Point {
@@ -89,8 +110,20 @@ mod windows {
     }
 
     #[repr(C)]
+    #[derive(Copy, Clone)]
+    struct MouseInput {
+        dx: i32,
+        dy: i32,
+        mouse_data: u32,
+        dw_flags: u32,
+        time: u32,
+        dw_extra_info: usize,
+    }
+
+    #[repr(C)]
     union InputUnion {
         ki: KeybdInput,
+        mi: MouseInput,
         _pad: [u8; 32],
     }
 
@@ -118,6 +151,13 @@ mod windows {
             filter_min: u32,
             filter_max: u32,
         ) -> i32;
+        fn PeekMessageW(
+            msg: *mut Msg,
+            hwnd: *mut c_void,
+            filter_min: u32,
+            filter_max: u32,
+            remove: u32,
+        ) -> i32;
         fn TranslateMessage(msg: *const Msg) -> i32;
         fn DispatchMessageW(msg: *const Msg) -> isize;
         fn PostThreadMessageW(
@@ -130,15 +170,22 @@ mod windows {
         fn SendInput(count: u32, inputs: *const Input, size: i32) -> u32;
         fn MapVirtualKeyW(code: u32, map_type: u32) -> u32;
         fn SetConsoleCtrlHandler(handler: CtrlHandler, add: i32) -> i32;
+        fn CreateMutexW(attrs: *const c_void, owner: i32, name: *const u16) -> *mut c_void;
+        fn GetLastError() -> u32;
+    }
+
+    fn wide(text: &str) -> Vec<u16> {
+        text.encode_utf16().chain(std::iter::once(0)).collect()
     }
 
     unsafe extern "system" fn ctrl_handler(ctrl_type: u32) -> i32 {
         if ctrl_type == CTRL_C_EVENT || ctrl_type == CTRL_BREAK_EVENT {
             let thread_id = THREAD_ID.load(Ordering::SeqCst);
-            if thread_id != 0 {
-                PostThreadMessageW(thread_id, WM_QUIT, 0, 0);
+            if thread_id != 0 && PostThreadMessageW(thread_id, WM_QUIT, 0, 0) != 0 {
+                return 1;
             }
-            return 1;
+            // Could not request a graceful stop: let the default handler end us.
+            return 0;
         }
         0
     }
@@ -168,6 +215,35 @@ mod windows {
             dw_extra_info: 0,
         };
         SendInput(1, &input, size_of::<Input>() as i32);
+    }
+
+    unsafe fn send_mouse(button: u8, down: bool) {
+        let (flags, mouse_data) = match button {
+            1 => (if down { MOUSEEVENTF_LEFTDOWN } else { MOUSEEVENTF_LEFTUP }, 0),
+            2 => (if down { MOUSEEVENTF_RIGHTDOWN } else { MOUSEEVENTF_RIGHTUP }, 0),
+            3 => (if down { MOUSEEVENTF_MIDDLEDOWN } else { MOUSEEVENTF_MIDDLEUP }, 0),
+            4 => (if down { MOUSEEVENTF_XDOWN } else { MOUSEEVENTF_XUP }, XBUTTON1),
+            5 => (if down { MOUSEEVENTF_XDOWN } else { MOUSEEVENTF_XUP }, XBUTTON2),
+            _ => return,
+        };
+        let mut input: Input = zeroed();
+        input.type_ = INPUT_MOUSE;
+        input.u.mi = MouseInput {
+            dx: 0,
+            dy: 0,
+            mouse_data,
+            dw_flags: flags,
+            time: 0,
+            dw_extra_info: 0,
+        };
+        SendInput(1, &input, size_of::<Input>() as i32);
+    }
+
+    unsafe fn send_target(target: Target, down: bool) {
+        match target {
+            Target::Key { vk, scan } => send_key(vk, scan, !down),
+            Target::Mouse(button) => send_mouse(button, down),
+        }
     }
 
     fn match_event(from: u8, w_param: usize, info: &MsllHookStruct) -> Option<bool> {
@@ -217,13 +293,15 @@ mod windows {
         let Some(is_down) = match_event(FROM_BUTTON.load(Ordering::SeqCst), w_param, info) else {
             return CallNextHookEx(null_mut(), code, w_param, l_param);
         };
+        // Forward only real down/up transitions of the source button.
         let was_pressed = PRESSED.swap(is_down, Ordering::SeqCst);
-        let vk = TO_VK.load(Ordering::SeqCst);
-        let scan = TO_SCAN.load(Ordering::SeqCst);
-        if is_down && !was_pressed {
-            send_key(vk, scan, false);
-        } else if !is_down && was_pressed {
-            send_key(vk, scan, true);
+        if is_down != was_pressed {
+            // Never inject here: hand the work to the message loop and return.
+            let thread_id = THREAD_ID.load(Ordering::SeqCst);
+            if thread_id != 0 {
+                let press: usize = if is_down { 1 } else { 0 };
+                PostThreadMessageW(thread_id, WM_APP_REMAP, press, 0);
+            }
         }
         1
     }
@@ -241,38 +319,59 @@ mod windows {
         }
     }
 
-    fn parse_to(raw: &str) -> Result<u16, String> {
+    #[derive(Clone, Copy)]
+    enum Target {
+        Key { vk: u16, scan: u16 },
+        Mouse(u8),
+    }
+
+    fn parse_to(raw: &str) -> Result<Target, String> {
         let lower = raw.to_ascii_lowercase();
-        match lower.as_str() {
-            "enter" => Ok(0x0D),
-            "space" => Ok(0x20),
-            "tab" => Ok(0x09),
-            "esc" | "escape" => Ok(0x1B),
-            "backspace" => Ok(0x08),
-            "delete" | "del" => Ok(0x2E),
-            "up" => Ok(0x26),
-            "down" => Ok(0x28),
-            "left" => Ok(0x25),
-            "right" => Ok(0x27),
+        let vk = match lower.as_str() {
+            "left" | "lmb" | "mouse1" | "m1" => return Ok(Target::Mouse(1)),
+            "right" | "rmb" | "mouse2" | "m2" => return Ok(Target::Mouse(2)),
+            "middle" | "mmb" | "mouse3" | "m3" => return Ok(Target::Mouse(3)),
+            "back" | "x1" | "mouse4" | "m4" => return Ok(Target::Mouse(4)),
+            "forward" | "x2" | "mouse5" | "m5" => return Ok(Target::Mouse(5)),
+            "up" => 0x26,
+            "down" => 0x28,
+            "arrow-left" | "arrowleft" => 0x25,
+            "arrow-right" | "arrowright" => 0x27,
+            "enter" => 0x0D,
+            "space" => 0x20,
+            "tab" => 0x09,
+            "esc" | "escape" => 0x1B,
+            "backspace" => 0x08,
+            "delete" | "del" => 0x2E,
             _ => {
-                if lower.len() == 1 {
-                    let ch = lower.chars().next().unwrap();
-                    if ch.is_ascii_alphanumeric() {
-                        return Ok(ch.to_ascii_uppercase() as u16);
-                    }
-                }
-                if let Some(number) = lower.strip_prefix('f') {
-                    if let Ok(index) = number.parse::<u8>() {
-                        if (1..=24).contains(&index) {
-                            return Ok(0x70 + u16::from(index - 1));
-                        }
-                    }
-                }
-                Err(format!(
-                    "unknown key {raw:?}; use a-z, 0-9, f1-f12, enter, space, tab, esc, arrows"
-                ))
+                let Some(vk) = parse_letter_or_function(&lower) else {
+                    return Err(format!(
+                        "unknown key {raw:?}; use a-z, 0-9, f1-f24, enter, space, tab, esc, arrows, or a mouse button"
+                    ));
+                };
+                vk
+            }
+        };
+        let scan = unsafe { MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC) as u16 };
+        if scan == 0 {
+            return Err(format!("no scan code for key {raw:?}"));
+        }
+        Ok(Target::Key { vk, scan })
+    }
+
+    fn parse_letter_or_function(lower: &str) -> Option<u16> {
+        if lower.len() == 1 {
+            let ch = lower.chars().next().unwrap();
+            if ch.is_ascii_alphanumeric() {
+                return Some(ch.to_ascii_uppercase() as u16);
             }
         }
+        let number = lower.strip_prefix('f')?;
+        let index = number.parse::<u8>().ok()?;
+        if !(1..=24).contains(&index) {
+            return None;
+        }
+        Some(0x70 + u16::from(index - 1))
     }
 
     fn parse_seconds(args: &[String]) -> Result<Option<u64>, String> {
@@ -295,7 +394,7 @@ mod windows {
     }
 
     fn usage() -> String {
-        "usage: rebind <from> <to> [--seconds <n>]\n  from: left, right, middle, back, forward, x1, x2\n  to: a-z, 0-9, f1-f24, enter, space, tab, esc, arrows".into()
+        "usage: rebind <from> <to> [--seconds <n>]\n  from: left, right, middle, back, forward, x1, x2\n  to: a-z, 0-9, f1-f24, enter, space, tab, esc, up, down, arrow-left, arrow-right, or a mouse button (left, right, middle, back, forward, x1, x2)".into()
     }
 
     pub fn run(args: &[String]) -> Result<(), String> {
@@ -306,17 +405,29 @@ mod windows {
             return Err(usage());
         };
         let from = parse_from(from_raw)?;
-        let vk = parse_to(to_raw)?;
+        let target = parse_to(to_raw)?;
         let seconds = parse_seconds(&args[2..])?;
-        let scan = unsafe { MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC) as u16 };
-        if scan == 0 {
-            return Err(format!("no scan code for key {to_raw:?}"));
+
+        // One instance at a time: keep a single global hook so behavior stays predictable.
+        let mutex_name = wide("Local\\razer-rebind");
+        let mutex = unsafe { CreateMutexW(null_mut(), 0, mutex_name.as_ptr()) };
+        let last_error = unsafe { GetLastError() };
+        if mutex.is_null() {
+            return Err("failed to create rebind mutex".into());
+        }
+        if last_error == ERROR_ALREADY_EXISTS {
+            return Err("another rebind is already running; stop it first".into());
         }
 
         FROM_BUTTON.store(from, Ordering::SeqCst);
-        TO_VK.store(vk, Ordering::SeqCst);
-        TO_SCAN.store(scan, Ordering::SeqCst);
         PRESSED.store(false, Ordering::SeqCst);
+
+        // Create this thread's message queue before installing the ctrl handler
+        // so PostThreadMessageW from the handler always has a queue to target.
+        unsafe {
+            let mut msg: Msg = zeroed();
+            PeekMessageW(&mut msg, null_mut(), 0, 0, 0);
+        }
 
         THREAD_ID.store(unsafe { GetCurrentThreadId() }, Ordering::SeqCst);
         unsafe {
@@ -324,16 +435,18 @@ mod windows {
         }
         let hook = unsafe { SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), null_mut(), 0) };
         if hook.is_null() {
-            return Err(format!(
-                "SetWindowsHookExW failed: {}",
-                std::io::Error::last_os_error()
-            ));
+            let error = std::io::Error::last_os_error();
+            unsafe { SetConsoleCtrlHandler(Some(ctrl_handler), 0) };
+            THREAD_ID.store(0, Ordering::SeqCst);
+            return Err(format!("SetWindowsHookExW failed: {error}"));
         }
 
-        println!(
-            "rebinding {} -> {} (scan {:#04x})",
-            from_raw, to_raw, scan
-        );
+        match target {
+            Target::Key { scan, .. } => {
+                println!("rebinding {from_raw} -> key {to_raw} (scan {scan:#04x})")
+            }
+            Target::Mouse(_) => println!("rebinding {from_raw} -> mouse button {to_raw}"),
+        }
         if let Some(value) = seconds {
             println!("test window: {value} seconds");
         } else {
@@ -353,11 +466,18 @@ mod windows {
             });
         }
 
+        let mut injected_down = false;
         let mut msg: Msg = unsafe { zeroed() };
         loop {
             let result = unsafe { GetMessageW(&mut msg, null_mut(), 0, 0) };
             if result == 0 || result == -1 {
                 break;
+            }
+            if msg.message == WM_APP_REMAP {
+                let down = msg.w_param != 0;
+                unsafe { send_target(target, down) };
+                injected_down = down;
+                continue;
             }
             unsafe {
                 TranslateMessage(&msg);
@@ -365,13 +485,12 @@ mod windows {
             }
         }
 
-        if PRESSED.swap(false, Ordering::SeqCst) {
-            let vk = TO_VK.load(Ordering::SeqCst);
-            let scan = TO_SCAN.load(Ordering::SeqCst);
-            unsafe { send_key(vk, scan, true) };
+        // Remove the hook before the final release so it cannot re-enter us.
+        unsafe { UnhookWindowsHookEx(hook) };
+        if injected_down {
+            unsafe { send_target(target, false) };
         }
         unsafe {
-            UnhookWindowsHookEx(hook);
             SetConsoleCtrlHandler(Some(ctrl_handler), 0);
         }
         THREAD_ID.store(0, Ordering::SeqCst);
