@@ -10,10 +10,16 @@
 //! its own thread; the message loop performs the `SendInput` after the callback
 //! has returned. This is the pattern the Win32 docs recommend.
 
+use crate::rebind::windows::start_bindings;
+use std::cell::RefCell;
+use std::sync::atomic::AtomicU32;
+use std::sync::Arc;
+use std::thread::JoinHandle;
+
 pub fn cmd_rebind(args: &[String]) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
-        windows::run(args)
+        windows::run_cli(args)
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -22,19 +28,99 @@ pub fn cmd_rebind(args: &[String]) -> Result<(), String> {
     }
 }
 
+static THREAD_ID: AtomicU32 = AtomicU32::new(0);
+// Bit set per source button currently held, so duplicate down/up events
+// forward only on real transitions.
+static PRESSED: AtomicU32 = AtomicU32::new(0);
+
+// The low-level hook callback runs on the thread that installed the hook,
+// so per-service bindings live in a thread-local and can change on restart.
+thread_local! {
+    static MAPPINGS: RefCell<Vec<Binding>> = RefCell::new(Vec::new());
+}
+
+pub struct RebindHandle {
+    thread: Option<JoinHandle<()>>,
+    thread_id: Arc<AtomicU32>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Button {
+    Left,
+    Right,
+    Middle,
+    Back,
+    Forward,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Target {
+    Key { vk: u16, scan: u16 },
+    Mouse(Button),
+}
+
+#[derive(Clone, Copy)]
+pub struct Binding {
+    source: Button,
+    target: Target,
+}
+
+#[cfg(target_os = "windows")]
+pub fn start(
+    pairs: Vec<(String, String)>,
+    handle_ctrl_c: bool,
+) -> Result<RebindHandle, String> {
+    let bindings = windows::parse_pairs(&pairs)?;
+    start_bindings(bindings, handle_ctrl_c)
+}
+
+#[cfg(target_os = "windows")]
+pub fn parse_pairs(pairs: &[(String, String)]) -> Result<Vec<Binding>, String> {
+    windows::parse_pairs(pairs)
+}
+
+#[cfg(not(windows))]
+pub fn parse_pairs(pairs: &[(String, String)]) -> Result<Vec<Binding>, String> {
+    Err("unimplemented".into())
+}
+
+#[cfg(not(windows))]
+pub fn start(
+    pairs: Vec<(String, String)>,
+    handle_ctrl_c: bool,
+) -> Result<RebindHandle, String> {
+    Err("unimplemented".into())
+}
+
+fn parse_from(raw: &str) -> Result<Button, String> {
+    match raw.to_ascii_lowercase().as_str() {
+        "left" | "lmb" | "mouse1" | "m1" => Ok(Button::Left),
+        "right" | "rmb" | "mouse2" | "m2" => Ok(Button::Right),
+        "middle" | "mmb" | "mouse3" | "m3" => Ok(Button::Middle),
+        "back" | "x1" | "mouse4" | "m4" => Ok(Button::Back),
+        "forward" | "x2" | "mouse5" | "m5" => Ok(Button::Forward),
+        other => Err(format!(
+            "unknown mouse button {other:?}; use left, right, middle, back, forward, x1, x2"
+        )),
+    }
+}
+
 #[cfg(target_os = "windows")]
 mod windows {
+    use crate::rebind::{parse_from, Binding, Button, RebindHandle, Target, MAPPINGS, PRESSED, THREAD_ID};
     use std::ffi::c_void;
     use std::mem::{size_of, zeroed};
     use std::ptr::null_mut;
     use std::sync::atomic::{AtomicU32, Ordering};
-    use std::sync::OnceLock;
+    use std::sync::mpsc;
+    use std::sync::Arc;
     use std::time::Duration;
 
     const WH_MOUSE_LL: i32 = 14;
     const WM_QUIT: u32 = 0x0012;
-    // Posted to our own thread: the low byte carries 1 for a synthetic press and 0 for a release,
-    // the next byte carries the source button index. The value 0x8001 is WM_APP + 1.
+    // Posted to our own thread: the low byte carries 1 for a synthetic press and
+    // 0 for a release, the next byte carries the source button index.
+    // The value 0x8001 is WM_APP + 1.
     const WM_APP_REMAP: u32 = 0x8001;
     const WM_LBUTTONDOWN: usize = 0x0201;
     const WM_LBUTTONUP: usize = 0x0202;
@@ -64,12 +150,6 @@ mod windows {
     const CTRL_C_EVENT: u32 = 0;
     const CTRL_BREAK_EVENT: u32 = 1;
     const ERROR_ALREADY_EXISTS: u32 = 183;
-
-    static THREAD_ID: AtomicU32 = AtomicU32::new(0);
-    // Bit set per source button currently held, so duplicate down/up events
-    // forward only on real transitions.
-    static PRESSED: AtomicU32 = AtomicU32::new(0);
-    static MAPPINGS: OnceLock<Vec<Binding>> = OnceLock::new();
 
     #[repr(C)]
     struct Point {
@@ -168,32 +248,188 @@ mod windows {
         fn MapVirtualKeyW(code: u32, map_type: u32) -> u32;
         fn SetConsoleCtrlHandler(handler: CtrlHandler, add: i32) -> i32;
         fn CreateMutexW(attrs: *const c_void, owner: i32, name: *const u16) -> *mut c_void;
+        fn CloseHandle(handle: *mut c_void) -> i32;
         fn GetLastError() -> u32;
     }
 
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    enum Button {
-        Left,
-        Right,
-        Middle,
-        Back,
-        Forward,
+    impl RebindHandle {
+        pub(crate) fn thread_id(&self) -> u32 {
+            self.thread_id.load(Ordering::SeqCst)
+        }
+
+        pub(crate) fn stop(mut self) {
+            self.shutdown();
+        }
+
+        // Blocks until the service exits, without requesting a stop.
+        pub(crate) fn wait(mut self) {
+            if let Some(thread) = self.thread.take() {
+                let _ = thread.join();
+            }
+            self.thread_id.store(0, Ordering::SeqCst);
+        }
+
+        fn shutdown(&mut self) {
+            let thread_id = self.thread_id.load(Ordering::SeqCst);
+            if thread_id != 0 {
+                unsafe { PostThreadMessageW(thread_id, WM_QUIT, 0, 0) };
+            }
+            if let Some(thread) = self.thread.take() {
+                let _ = thread.join();
+            }
+            self.thread_id.store(0, Ordering::SeqCst);
+        }
     }
 
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    enum Target {
-        Key { vk: u16, scan: u16 },
-        Mouse(Button),
+    impl Drop for RebindHandle {
+        fn drop(&mut self) {
+            self.shutdown();
+        }
     }
 
-    #[derive(Clone, Copy)]
-    struct Binding {
-        source: Button,
-        target: Target,
+    pub fn start_bindings(
+        bindings: Vec<Binding>,
+        handle_ctrl_c: bool,
+    ) -> Result<RebindHandle, String> {
+        let thread_id = Arc::new(AtomicU32::new(0));
+        let worker_thread_id = Arc::clone(&thread_id);
+        let (startup_tx, startup_rx) = mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            run_service(bindings, handle_ctrl_c, startup_tx, worker_thread_id);
+        });
+        match startup_rx.recv() {
+            Ok(Ok(())) => Ok(RebindHandle {
+                thread: Some(thread),
+                thread_id,
+            }),
+            Ok(Err(error)) => {
+                let _ = thread.join();
+                Err(error)
+            }
+            Err(_) => {
+                let _ = thread.join();
+                Err("rebind worker stopped before starting".into())
+            }
+        }
     }
 
-    fn wide(text: &str) -> Vec<u16> {
-        text.encode_utf16().chain(std::iter::once(0)).collect()
+    fn run_service(
+        bindings: Vec<Binding>,
+        handle_ctrl_c: bool,
+        startup: mpsc::Sender<Result<(), String>>,
+        thread_id_shared: Arc<AtomicU32>,
+    ) {
+        let mutex_name = to_utf16_null_terminated("Local\\razer-rebind");
+        let mutex = unsafe { CreateMutexW(null_mut(), 0, mutex_name.as_ptr()) };
+        let last_error = unsafe { GetLastError() };
+        if mutex.is_null() {
+            let _ = startup.send(Err("failed to create rebind mutex".into()));
+            return;
+        }
+        if last_error == ERROR_ALREADY_EXISTS {
+            unsafe { CloseHandle(mutex) };
+            let _ = startup.send(Err(
+                "another rebind is already running; stop it first".into()
+            ));
+            return;
+        }
+
+        MAPPINGS.with(|mappings| {
+            let mut mappings = mappings.borrow_mut();
+            mappings.clear();
+            mappings.extend_from_slice(&bindings);
+        });
+        PRESSED.store(0, Ordering::SeqCst);
+
+        // Create this thread's message queue before installing the ctrl handler
+        // so PostThreadMessageW from the handler always has a queue to target.
+        unsafe {
+            let mut msg: Msg = zeroed();
+            PeekMessageW(&mut msg, null_mut(), 0, 0, 0);
+        }
+
+        let thread_id = unsafe { GetCurrentThreadId() };
+        THREAD_ID.store(thread_id, Ordering::SeqCst);
+        thread_id_shared.store(thread_id, Ordering::SeqCst);
+
+        if handle_ctrl_c {
+            unsafe { SetConsoleCtrlHandler(Some(ctrl_handler), 1) };
+        }
+
+        let hook = unsafe { SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), null_mut(), 0) };
+        if hook.is_null() {
+            let error = std::io::Error::last_os_error();
+            if handle_ctrl_c {
+                unsafe { SetConsoleCtrlHandler(Some(ctrl_handler), 0) };
+            }
+            THREAD_ID.store(0, Ordering::SeqCst);
+            thread_id_shared.store(0, Ordering::SeqCst);
+            unsafe { CloseHandle(mutex) };
+            let _ = startup.send(Err(format!("SetWindowsHookExW failed: {error}")));
+            return;
+        }
+
+        let _ = startup.send(Ok(()));
+
+        let mut holds: Vec<(Target, u32)> = Vec::new();
+        let mut msg: Msg = unsafe { zeroed() };
+        loop {
+            let result = unsafe { GetMessageW(&mut msg, null_mut(), 0, 0) };
+            if result == 0 || result == -1 {
+                break;
+            }
+            if msg.message == WM_APP_REMAP {
+                let index = (msg.w_param >> 8) as u32;
+                let down = msg.w_param & 1 != 0;
+                let Some(button) = button_from_index(index) else {
+                    continue;
+                };
+                let Some(target) = lookup_target(button) else {
+                    continue;
+                };
+                unsafe { apply_hold(&mut holds, target, down) };
+                continue;
+            }
+            unsafe {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+
+        // Remove the hook before the final releases so it cannot re-enter us.
+        unsafe { UnhookWindowsHookEx(hook) };
+        for (target, count) in &holds {
+            if *count > 0 {
+                unsafe { send_target(*target, false) };
+            }
+        }
+        holds.clear();
+        if handle_ctrl_c {
+            unsafe { SetConsoleCtrlHandler(Some(ctrl_handler), 0) };
+        }
+        THREAD_ID.store(0, Ordering::SeqCst);
+        thread_id_shared.store(0, Ordering::SeqCst);
+        MAPPINGS.with(|mappings| mappings.borrow_mut().clear());
+        unsafe { CloseHandle(mutex) };
+    }
+
+    pub fn parse_pairs(pairs: &[(String, String)]) -> Result<Vec<Binding>, String> {
+        let mut bindings: Vec<Binding> = Vec::with_capacity(pairs.len());
+        for (from, to) in pairs {
+            let source = parse_from(from)?;
+            if bindings.iter().any(|binding| binding.source == source) {
+                return Err(format!("duplicate source button {from:?}"));
+            }
+            let target = parse_to(to)?;
+            bindings.push(Binding { source, target });
+        }
+        Ok(bindings)
+    }
+
+    fn to_utf16_null_terminated(text: &str) -> Vec<u16> {
+        let mut result: Vec<u16> = text.encode_utf16().collect();
+        result.push(0);
+        result
     }
 
     fn button_index(button: Button) -> u32 {
@@ -219,6 +455,16 @@ mod windows {
 
     fn button_bit(button: Button) -> u32 {
         1 << button_index(button)
+    }
+
+    fn lookup_target(button: Button) -> Option<Target> {
+        MAPPINGS.with(|mappings| {
+            mappings
+                .borrow()
+                .iter()
+                .find(|binding| binding.source == button)
+                .map(|binding| binding.target)
+        })
     }
 
     fn is_extended_key(vk: u16) -> bool {
@@ -289,7 +535,7 @@ mod windows {
             WM_RBUTTONDOWN | WM_RBUTTONUP => Button::Right,
             WM_MBUTTONDOWN | WM_MBUTTONUP => Button::Middle,
             WM_XBUTTONDOWN | WM_XBUTTONUP => {
-                let xbutton = (info.mouse_data >> 16) as u32;
+                let xbutton = info.mouse_data >> 16;
                 if xbutton == XBUTTON1 {
                     Button::Back
                 } else if xbutton == XBUTTON2 {
@@ -326,10 +572,13 @@ mod windows {
         let Some((button, is_down)) = identify_button(w_param, info) else {
             return CallNextHookEx(null_mut(), code, w_param, l_param);
         };
-        let Some(mappings) = MAPPINGS.get() else {
-            return CallNextHookEx(null_mut(), code, w_param, l_param);
-        };
-        if !mappings.iter().any(|binding| binding.source == button) {
+        let configured = MAPPINGS.with(|mappings| {
+            mappings
+                .borrow()
+                .iter()
+                .any(|binding| binding.source == button)
+        });
+        if !configured {
             return CallNextHookEx(null_mut(), code, w_param, l_param);
         }
         let bit = button_bit(button);
@@ -349,20 +598,7 @@ mod windows {
         1
     }
 
-    fn parse_from(raw: &str) -> Result<Button, String> {
-        match raw.to_ascii_lowercase().as_str() {
-            "left" | "lmb" | "mouse1" | "m1" => Ok(Button::Left),
-            "right" | "rmb" | "mouse2" | "m2" => Ok(Button::Right),
-            "middle" | "mmb" | "mouse3" | "m3" => Ok(Button::Middle),
-            "back" | "x1" | "mouse4" | "m4" => Ok(Button::Back),
-            "forward" | "x2" | "mouse5" | "m5" => Ok(Button::Forward),
-            other => Err(format!(
-                "unknown mouse button {other:?}; use left, right, middle, back, forward, x1, x2"
-            )),
-        }
-    }
-
-    fn parse_to(raw: &str) -> Result<Target, String> {
+    pub fn parse_to(raw: &str) -> Result<Target, String> {
         let lower = raw.to_ascii_lowercase();
         let vk = match lower.as_str() {
             "left" | "lmb" | "mouse1" | "m1" => return Ok(Target::Mouse(Button::Left)),
@@ -411,6 +647,30 @@ mod windows {
         Some(0x70 + u16::from(index - 1))
     }
 
+    // Tracks how many sources currently hold each target so overlapping holds
+    // inject one target down and one target up.
+    unsafe fn apply_hold(holds: &mut Vec<(Target, u32)>, target: Target, down: bool) {
+        if let Some(position) = holds.iter().position(|(held, _)| *held == target) {
+            let count = &mut holds[position].1;
+            if down {
+                if *count == 0 {
+                    send_target(target, true);
+                }
+                *count += 1;
+            } else if *count > 0 {
+                *count -= 1;
+                if *count == 0 {
+                    send_target(target, false);
+                }
+            }
+            return;
+        }
+        if down {
+            send_target(target, true);
+            holds.push((target, 1));
+        }
+    }
+
     fn take_seconds(args: &[String]) -> Result<(Option<u64>, Vec<String>), String> {
         let mut seconds = None;
         let mut mapping_args = Vec::new();
@@ -440,96 +700,36 @@ mod windows {
         Ok(seconds)
     }
 
-    fn parse_bindings(mapping_args: &[String]) -> Result<Vec<Binding>, String> {
+    fn token_pairs(mapping_args: &[String]) -> Result<Vec<(String, String)>, String> {
         if mapping_args.is_empty() || mapping_args.len() % 2 != 0 {
             return Err(usage());
         }
-        let mut bindings: Vec<Binding> = Vec::with_capacity(mapping_args.len() / 2);
-        for pair in mapping_args.chunks(2) {
-            let source = parse_from(&pair[0])?;
-            if bindings.iter().any(|binding| binding.source == source) {
-                return Err(format!("duplicate source button {:?}", pair[0]));
-            }
-            let target = parse_to(&pair[1])?;
-            bindings.push(Binding { source, target });
+        let mut pairs = Vec::with_capacity(mapping_args.len() / 2);
+        let mut index = 0;
+        while index < mapping_args.len() {
+            pairs.push((mapping_args[index].clone(), mapping_args[index + 1].clone()));
+            index += 2;
         }
-        Ok(bindings)
-    }
-
-    // Tracks how many sources currently hold each target so overlapping holds
-    // inject one target down and one target up.
-    unsafe fn apply_hold(holds: &mut Vec<(Target, u32)>, target: Target, down: bool) {
-        if let Some(position) = holds.iter().position(|(held, _)| *held == target) {
-            let count = &mut holds[position].1;
-            if down {
-                if *count == 0 {
-                    send_target(target, true);
-                }
-                *count += 1;
-            } else if *count > 0 {
-                *count -= 1;
-                if *count == 0 {
-                    send_target(target, false);
-                }
-            }
-            return;
-        }
-        if down {
-            send_target(target, true);
-            holds.push((target, 1));
-        }
+        Ok(pairs)
     }
 
     fn usage() -> String {
         "usage: rebind <from> <to> [<from> <to> ...] [--seconds <n>]\n  from: left, right, middle, back, forward, x1, x2\n  to: a-z, 0-9, f1-f24, enter, space, tab, esc, up, down, arrow-left, arrow-right, or a mouse button (left, right, middle, back, forward, x1, x2)\n  Repeat <from> <to> pairs to remap several buttons at once.".into()
     }
 
-    pub fn run(args: &[String]) -> Result<(), String> {
+    pub fn run_cli(args: &[String]) -> Result<(), String> {
         let (seconds, mapping_args) = take_seconds(args)?;
-        let bindings = parse_bindings(&mapping_args)?;
+        let pairs = token_pairs(&mapping_args)?;
+        let bindings = parse_pairs(&pairs)?;
 
-        // One instance at a time: keep a single global hook so behavior stays predictable.
-        let mutex_name = wide("Local\\razer-rebind");
-        let mutex = unsafe { CreateMutexW(null_mut(), 0, mutex_name.as_ptr()) };
-        let last_error = unsafe { GetLastError() };
-        if mutex.is_null() {
-            return Err("failed to create rebind mutex".into());
-        }
-        if last_error == ERROR_ALREADY_EXISTS {
-            return Err("another rebind is already running; stop it first".into());
-        }
+        let handle = start_bindings(bindings.clone(), true)?;
 
-        PRESSED.store(0, Ordering::SeqCst);
-        if MAPPINGS.set(bindings).is_err() {
-            return Err("rebind mappings already initialized".into());
-        }
-
-        // Create this thread's message queue before installing the ctrl handler
-        // so PostThreadMessageW from the handler always has a queue to target.
-        unsafe {
-            let mut msg: Msg = zeroed();
-            PeekMessageW(&mut msg, null_mut(), 0, 0, 0);
-        }
-
-        THREAD_ID.store(unsafe { GetCurrentThreadId() }, Ordering::SeqCst);
-        unsafe {
-            SetConsoleCtrlHandler(Some(ctrl_handler), 1);
-        }
-        let hook = unsafe { SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), null_mut(), 0) };
-        if hook.is_null() {
-            let error = std::io::Error::last_os_error();
-            unsafe { SetConsoleCtrlHandler(Some(ctrl_handler), 0) };
-            THREAD_ID.store(0, Ordering::SeqCst);
-            return Err(format!("SetWindowsHookExW failed: {error}"));
-        }
-
-        let bindings = MAPPINGS.get().expect("bindings set before hook");
-        for (pair, binding) in mapping_args.chunks(2).zip(bindings) {
+        for (pair, binding) in pairs.iter().zip(&bindings) {
             match binding.target {
                 Target::Key { scan, .. } => {
-                    println!("rebinding {} -> {} (scan {scan:#04x})", pair[0], pair[1])
+                    println!("rebinding {} -> {} (scan {scan:#04x})", pair.0, pair.1)
                 }
-                Target::Mouse(_) => println!("rebinding {} -> mouse {}", pair[0], pair[1]),
+                Target::Mouse(_) => println!("rebinding {} -> mouse {}", pair.0, pair.1),
             }
         }
         if let Some(value) = seconds {
@@ -545,52 +745,16 @@ mod windows {
         }
 
         if let Some(value) = seconds {
-            let target_thread = unsafe { GetCurrentThreadId() };
+            let thread_id = handle.thread_id();
             std::thread::spawn(move || {
                 std::thread::sleep(Duration::from_secs(value));
                 unsafe {
-                    PostThreadMessageW(target_thread, WM_QUIT, 0, 0);
+                    PostThreadMessageW(thread_id, WM_QUIT, 0, 0);
                 }
             });
         }
 
-        let mut holds: Vec<(Target, u32)> = Vec::new();
-        let mut msg: Msg = unsafe { zeroed() };
-        loop {
-            let result = unsafe { GetMessageW(&mut msg, null_mut(), 0, 0) };
-            if result == 0 || result == -1 {
-                break;
-            }
-            if msg.message == WM_APP_REMAP {
-                let index = (msg.w_param >> 8) as u32;
-                let down = msg.w_param & 1 != 0;
-                let Some(button) = button_from_index(index) else {
-                    continue;
-                };
-                let Some(binding) = bindings.iter().find(|binding| binding.source == button) else {
-                    continue;
-                };
-                unsafe { apply_hold(&mut holds, binding.target, down) };
-                continue;
-            }
-            unsafe {
-                TranslateMessage(&msg);
-                DispatchMessageW(&msg);
-            }
-        }
-
-        // Remove the hook before the final releases so it cannot re-enter us.
-        unsafe { UnhookWindowsHookEx(hook) };
-        for (target, count) in &holds {
-            if *count > 0 {
-                unsafe { send_target(*target, false) };
-            }
-        }
-        holds.clear();
-        unsafe {
-            SetConsoleCtrlHandler(Some(ctrl_handler), 0);
-        }
-        THREAD_ID.store(0, Ordering::SeqCst);
+        handle.wait();
         println!("rebind stopped");
         Ok(())
     }

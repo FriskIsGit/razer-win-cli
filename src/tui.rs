@@ -2,7 +2,7 @@ use std::cmp::{max, PartialEq};
 use hidapi::HidApi;
 use razer_hid::{Device, DeviceDef, LedRegion, Registry};
 use razer_hid::commands::lighting::Rgb;
-use crate::{cmd, to_brightness_percentage};
+use crate::{cmd, rebind, to_brightness_percentage};
 use crate::cmd::{
     apply_profile, cmd_dpi, cmd_get_dpi, cmd_get_polling, cmd_polling, delete_profile,
     list_profiles, load_profile, save_profile, validate_profile_name,
@@ -25,9 +25,20 @@ const DPI_X_INDEX: usize = 0;
 const DPI_Y_INDEX: usize = 1;
 const POLLING_INDEX: usize = 2;
 const LIGHTING_INDEX: usize = 3;
-const PROFILES_INDEX: usize = 4;
+const INPUT_REMAP_INDEX: usize = 4;
+const PROFILES_INDEX: usize = 5;
 
 const POLLING_TABLE: [u16; 3] = [125, 500, 1000];
+
+const REMAP_TOGGLE_ROW: usize = 0;
+const REMAP_ROWS: usize = 6;
+const REMAP_SOURCES: [(&str, &str); 5] = [
+    ("LEFT", "left"),
+    ("RIGHT", "right"),
+    ("MIDDLE", "middle"),
+    ("FORWARD", "forward"),
+    ("BACK", "back"),
+];
 
 const LIGHTING_ROW_LED: usize = 0;
 const LIGHTING_ROW_EFFECT: usize = 1;
@@ -66,6 +77,8 @@ pub fn start(api: HidApi, registry: Registry) -> Result<(), String> {
     let mut polling = cmd_get_polling(&device, definition).unwrap_or_default();
     let mut polling_index = POLLING_TABLE.iter().position(|p| *p == polling).unwrap_or_default();
     let mut lighting_state = LightingState::read_initial(&device, definition);
+    #[cfg(target_os = "windows")]
+    let mut remap_state = start_remap_state();
 
     let mut menu_items = build_menu_items(definition, x, y, polling);
 
@@ -160,6 +173,10 @@ pub fn start(api: HidApi, registry: Registry) -> Result<(), String> {
                     LIGHTING_INDEX => {
                         start_lighting_menu(&device, definition, &mut lighting_state, &mut buffer);
                     },
+                    INPUT_REMAP_INDEX => {
+                        #[cfg(target_os = "windows")]
+                        start_remap_menu(&mut remap_state, &mut buffer);
+                    },
                     PROFILES_INDEX => {
                         start_profiles_menu(&device, definition, &mut buffer, &mut lighting_state);
                         (x, y) = cmd_get_dpi(&device, definition).unwrap_or_default();
@@ -183,7 +200,7 @@ pub fn start(api: HidApi, registry: Registry) -> Result<(), String> {
     Ok(())
 }
 
-fn build_menu_items(definition: &DeviceDef, x: u16, y: u16, polling: u16) -> [UiRow; 5] {
+fn build_menu_items(definition: &DeviceDef, x: u16, y: u16, polling: u16) -> Vec<UiRow> {
     let mut show = definition.capabilities.dpi;
     let dpi_x = UiRow::new_with_visibility("DPI X", x.to_string(), show);
     let dpi_y = UiRow::new_with_visibility("DPI Y", y.to_string(), show);
@@ -193,8 +210,9 @@ fn build_menu_items(definition: &DeviceDef, x: u16, y: u16, polling: u16) -> [Ui
 
     show = definition.capabilities.lighting;
     let lighting = UiRow::new_with_visibility("LIGHTING", ">".into(), show);
+    let remap = UiRow::new_with_visibility("INPUT REMAP", ">".into(), cfg!(target_os = "windows"));
     let profiles = UiRow::new("PROFILES", ">".into());
-    return [dpi_x, dpi_y, polling_row, lighting, profiles];
+    vec![dpi_x, dpi_y, polling_row, lighting, remap, profiles]
 }
 
 fn first_index(rows: &[UiRow]) -> usize {
@@ -223,7 +241,7 @@ fn next_row_index_down(rows: &[UiRow], index: usize) -> usize {
     index
 }
 
-fn draw_ui(buffer: &mut String, definition: &DeviceDef, index: usize, menu_items: &[UiRow; 5], edit_mode: bool) {
+fn draw_ui(buffer: &mut String, definition: &DeviceDef, index: usize, menu_items: &[UiRow], edit_mode: bool) {
     draw_top(buffer);
     box_content(buffer, &definition.name);
     draw_separator(buffer);
@@ -856,7 +874,7 @@ fn draw_confirm_delete_ui(buffer: &mut String, name: &str) {
     draw_bottom(buffer);
 }
 
-fn draw_options(s: &mut String, index: usize, items: &[UiRow; 5], _edit_mode: bool) {
+fn draw_options(s: &mut String, index: usize, items: &[UiRow], _edit_mode: bool) {
     // Find widest item
     let mut max_length = 0;
     for item in items {
@@ -962,5 +980,272 @@ fn push_box_line(s: &mut String, content: &str) {
     }
     s.push(VERTICAL);
     s.push('\n');
+}
+
+// =========================================================================
+// Input remap screen (Windows only)
+// =========================================================================
+
+// Add KeyCode::Tab to inputs lib
+#[cfg(target_os = "windows")]
+const TAB_INPUT_CODE: u64 = 9;
+
+struct RemapState {
+    targets: [Option<String>; 5],
+    enabled: bool,
+    handle: Option<rebind::RebindHandle>,
+    status: Option<String>,
+}
+
+#[cfg(target_os = "windows")]
+fn start_remap_state() -> RemapState {
+    let mut state = RemapState {
+        targets: [None, None, None, None, None],
+        enabled: false,
+        handle: None,
+        status: None,
+    };
+    match cmd::load_rebinds() {
+        Ok(config) => {
+            for entry in config.bindings {
+                let Some(index) = remap_source_index(&entry.from) else {
+                    state.status = Some(format!("ignored unknown source {:?}", entry.from));
+                    continue;
+                };
+                let pair = [(entry.from.clone(), entry.to.clone())];
+                if rebind::parse_pairs(&pair).is_err() {
+                    state.status = Some(format!(
+                        "ignored invalid mapping {} -> {}",
+                        entry.from, entry.to
+                    ));
+                    continue;
+                }
+                state.targets[index] = Some(entry.to.to_ascii_lowercase());
+            }
+        }
+        Err(error) => state.status = Some(format!("could not load bindings: {error}")),
+    }
+    state
+}
+
+fn remap_source_index(token: &str) -> Option<usize> {
+    match token.to_ascii_lowercase().as_str() {
+        "left" | "lmb" => Some(0),
+        "right" | "rmb" => Some(1),
+        "middle" | "mmb" => Some(2),
+        "forward" | "x2" => Some(3),
+        "back" | "x1" => Some(4),
+        _ => None,
+    }
+}
+
+fn remap_pairs(state: &RemapState) -> Vec<(String, String)> {
+    let mut pairs = Vec::new();
+    for (index, target) in state.targets.iter().enumerate() {
+        if let Some(target) = target {
+            let mouse_button = REMAP_SOURCES[index].1.to_string();
+            pairs.push((mouse_button, target.clone()));
+        }
+    }
+    pairs
+}
+
+fn remap_save(state: &mut RemapState) {
+    let mut entries = Vec::new();
+    for (index, target) in state.targets.iter().enumerate() {
+        if let Some(target) = target {
+            entries.push(cmd::RebindEntry {
+                from: REMAP_SOURCES[index].1.to_string(),
+                to: target.clone(),
+            });
+        }
+    }
+    let config = cmd::RebindConfig { bindings: entries };
+    if let Err(error) = cmd::save_rebinds(&config) {
+        state.status = Some(format!("failed to save bindings: {error}"));
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn remap_refresh(state: &mut RemapState) {
+    if let Some(handle) = state.handle.take() {
+        handle.stop();
+    }
+    if !state.enabled {
+        state.status = Some("remapping off".into());
+        return;
+    }
+    match rebind::start(remap_pairs(state), false) {
+        Ok(handle) => {
+            state.handle = Some(handle);
+            state.status = Some("remapping on".into());
+        }
+        Err(error) => {
+            state.enabled = false;
+            state.status = Some(format!("failed to start: {error}"));
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn start_remap_menu(state: &mut RemapState, buffer: &mut String) {
+    let mut index = 0;
+    loop {
+        crate::inputs::clear_console();
+
+        draw_remap_ui(buffer, state, index);
+        println!("{buffer}");
+        buffer.clear();
+
+        match crate::inputs::read_key() {
+            KeyCode::Escape | KeyCode::Backspace => break,
+            KeyCode::ArrowUp => {
+                if index > 0 {
+                    index -= 1;
+                }
+            }
+            KeyCode::ArrowDown => {
+                if index + 1 < REMAP_ROWS {
+                    index += 1;
+                }
+            }
+            KeyCode::ArrowLeft | KeyCode::ArrowRight => {
+                if index == REMAP_TOGGLE_ROW {
+                    state.enabled = !state.enabled;
+                    remap_refresh(state);
+                }
+            }
+            KeyCode::Enter => {
+                if index == REMAP_TOGGLE_ROW {
+                    state.enabled = !state.enabled;
+                    remap_refresh(state);
+                } else {
+                    let source = index - 1;
+                    if let Some(choice) = remap_capture(buffer) {
+                        state.targets[source] = choice;
+                        remap_refresh(state);
+                        remap_save(state);
+                    }
+                }
+            }
+            KeyCode::Delete => {
+                if index != REMAP_TOGGLE_ROW {
+                    state.targets[index - 1] = None;
+                    remap_refresh(state);
+                    remap_save(state);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn remap_capture(buffer: &mut String) -> Option<Option<String>> {
+    loop {
+        crate::inputs::clear_console();
+
+        draw_remap_capture_ui(buffer);
+        println!("{buffer}");
+        buffer.clear();
+
+        match crate::inputs::read_key() {
+            KeyCode::Escape => return None,
+            KeyCode::Delete => return Some(None),
+            KeyCode::Other(TAB_INPUT_CODE) => {
+                if let Some(mouse_target) = remap_pick_mouse(buffer) {
+                    return Some(Some(mouse_target));
+                }
+            }
+            KeyCode::Char(c) if c.is_ascii_alphanumeric() => {
+                return Some(Some(c.to_ascii_lowercase().to_string()));
+            }
+            KeyCode::ArrowUp => return Some(Some("up".into())),
+            KeyCode::ArrowDown => return Some(Some("down".into())),
+            KeyCode::ArrowLeft => return Some(Some("arrow-left".into())),
+            KeyCode::ArrowRight => return Some(Some("arrow-right".into())),
+            KeyCode::Enter => return Some(Some("enter".into())),
+            KeyCode::Space => return Some(Some("space".into())),
+            KeyCode::Backspace => return Some(Some("backspace".into())),
+            _ => {}
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn remap_pick_mouse(buffer: &mut String) -> Option<String> {
+    let mut index = 0;
+    loop {
+        crate::inputs::clear_console();
+
+        draw_remap_mouse_picker(buffer, index);
+        println!("{buffer}");
+        buffer.clear();
+
+        match crate::inputs::read_key() {
+            KeyCode::Escape | KeyCode::Backspace => return None,
+            KeyCode::ArrowUp => {
+                if index > 0 {
+                    index -= 1;
+                }
+            }
+            KeyCode::ArrowDown => {
+                if index + 1 < REMAP_SOURCES.len() {
+                    index += 1;
+                }
+            }
+            KeyCode::Enter => return Some(REMAP_SOURCES[index].1.to_string()),
+            _ => {}
+        }
+    }
+}
+
+fn draw_remap_ui(buffer: &mut String, state: &RemapState, index: usize) {
+    draw_top(buffer);
+    box_and_side_pad(buffer, "< BACK", "INPUT REMAP");
+    draw_separator(buffer);
+
+    let toggle = if state.enabled { "ON" } else { "OFF" };
+    let marker = if index == REMAP_TOGGLE_ROW { "> " } else { "  " };
+    box_content(buffer, &format!("{marker}REMAP    {toggle}"));
+
+    draw_separator(buffer);
+    for (source_index, (name, _)) in REMAP_SOURCES.iter().enumerate() {
+        let row = source_index + 1;
+        let marker = if index == row { "> " } else { "  " };
+        let current = state.targets[source_index].as_deref().unwrap_or("(none)");
+        box_content(buffer, &format!("{marker}{name:<8}{current}"));
+    }
+    draw_separator(buffer);
+    if let Some(status) = &state.status {
+        box_content(buffer, status);
+        draw_separator(buffer);
+    }
+    box_content(buffer, "[↑/↓] Navigate  [←/→] Toggle");
+    box_content(buffer, "[Enter] Edit  [Del] Clear  [Bksp] Back");
+    draw_bottom(buffer);
+}
+
+fn draw_remap_capture_ui(buffer: &mut String) {
+    draw_top(buffer);
+    box_and_side_pad(buffer, "< BACK", "INPUT REMAP");
+    draw_separator(buffer);
+    box_content(buffer, "Press the desired key.");
+    box_content(buffer, "[Tab] Mouse button  [Del] Clear");
+    box_content(buffer, "[Esc] Cancel");
+    draw_bottom(buffer);
+}
+
+fn draw_remap_mouse_picker(buffer: &mut String, index: usize) {
+    draw_top(buffer);
+    box_and_side_pad(buffer, "< BACK", "MOUSE BUTTON");
+    draw_separator(buffer);
+    for (source_index, (name, _)) in REMAP_SOURCES.iter().enumerate() {
+        let marker = if source_index == index { "> " } else { "  " };
+        box_content(buffer, &format!("{marker}{name}"));
+    }
+    draw_separator(buffer);
+    box_content(buffer, "[↑/↓] Select  [Enter] Use  [Esc] Back");
+    draw_bottom(buffer);
 }
 

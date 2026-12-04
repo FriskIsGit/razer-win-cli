@@ -9,6 +9,7 @@ use razer_hid::commands::dpi::DpiStage;
 use razer_hid::commands::lighting::Rgb;
 use razer_hid::commands::{NOSTORE, VARSTORE};
 use razer_hid::commands::info::mode;
+use serde::{Deserialize, Serialize};
 use crate::{parse_hex_to_u8, parse_hex_to_u16, ProfileSettings, DpiSettings, Effect, ZoneSettings, Profile };
 
 /// Auto-detect the single connected Razer device. Returns an error if zero or
@@ -500,13 +501,14 @@ pub fn apply_profile(device: &Device, def: &DeviceDef, name: &str) -> Result<Pro
 // =========================================================================
 
 const PROFILES_PATH_ENV_VAR: &str = "RAZER_CLI_PROFILES_DIR";
+const CONFIG_FOLDER: &str = ".razer-win-cli";
 
 fn profiles_dir() -> PathBuf {
     if let Some(dir) = env::var_os(PROFILES_PATH_ENV_VAR) {
         return PathBuf::from(dir);
     }
     if let Some(home) = get_home_directory() {
-        return PathBuf::from(home).join(".razer-win-cli").join("profiles");
+        return PathBuf::from(home).join(CONFIG_FOLDER).join("profiles");
     }
     return PathBuf::from("profiles")
 }
@@ -519,6 +521,62 @@ fn get_home_directory() -> Option<OsString> {
 #[cfg(not(windows))]
 fn get_home_directory() -> Option<OsString> {
     env::var_os("HOME")
+}
+
+// =========================================================================
+// Rebind config store
+// =========================================================================
+
+const REBINDS_PATH_ENV_VAR: &str = "RAZER_CLI_REBINDS_PATH";
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct RebindConfig {
+    #[serde(default)]
+    pub bindings: Vec<RebindEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RebindEntry {
+    pub from: String,
+    pub to: String,
+}
+
+fn config_dir() -> PathBuf {
+    if let Some(home) = get_home_directory() {
+        PathBuf::from(home).join(CONFIG_FOLDER)
+    } else {
+        PathBuf::from(CONFIG_FOLDER)
+    }
+}
+
+fn rebinds_path() -> PathBuf {
+    if let Some(path) = env::var_os(REBINDS_PATH_ENV_VAR) {
+        return PathBuf::from(path);
+    }
+    config_dir().join("rebinds.json")
+}
+
+pub fn load_rebinds() -> Result<RebindConfig, String> {
+    let path = rebinds_path();
+    let src = match read_to_string(&path) {
+        Ok(src) => src,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(RebindConfig::default())
+        }
+        Err(e) => return Err(format!("read {}: {e}", path.display())),
+    };
+    serde_json::from_str(&src).map_err(|e| format!("parse {}: {e}", path.display()))
+}
+
+pub fn save_rebinds(config: &RebindConfig) -> Result<(), String> {
+    let path = rebinds_path();
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+    }
+    let json = serde_json::to_string_pretty(config).map_err(|e| e.to_string())?;
+    write(&path, json).map_err(|e| format!("write {}: {e}", path.display()))
 }
 
 fn profile_path(name: &str) -> Result<PathBuf, String> {
